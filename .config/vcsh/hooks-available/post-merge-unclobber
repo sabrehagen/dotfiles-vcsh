@@ -1,15 +1,13 @@
 #!/bin/sh
 
-# This finds objects that the pre-merge script moved out of the way to
-# avoid conflicts when running `vcsh clone` and moves them back to their
-# original places. The result is that the Git repository gets checked out
-# without error and the pre-existing files end up back in the working
-# directory. Git and thus vcsh now see these as un-staged changes to the
-# working branch and you can deal with them as usual.
+# Restore untracked files moved before merge so they appear as unstaged diffs
+ref=$(git rev-parse --quiet --verify FETCH_HEAD 2>/dev/null \
+  || git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null \
+  || echo refs/remotes/origin/master)
 
-worktree="$VCSH_BASE"
-_ref="$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || echo refs/remotes/origin/master)"
-
-git ls-tree -r --name-only "$_ref" | while IFS= read -r object; do
-  [ -e "$worktree/$object.vcsh-unclobber" ] && mv -- "$worktree/$object.vcsh-unclobber" "$worktree/$object"
-done
+git -C "$VCSH_BASE" -c core.quotePath=false ls-tree --full-tree -r --name-only "$ref" 2>/dev/null | \
+  while IFS= read -r object; do
+    src="$VCSH_BASE/$object.vcsh-unclobber"
+    [ -e "$src" ] || [ -L "$src" ] || continue
+    mv -- "$src" "$VCSH_BASE/$object"
+  done

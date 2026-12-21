@@ -1,127 +1,122 @@
-# For git checkout and git pull: move conflicting files to .vcsh-unclobber
-# before the operation, then restore them after so they appear as unstaged
-# changes for inspection.  Handles both untracked files and tracked files
-# with local modifications.
+# Move untracked files colliding with incoming commits out of the way and retry,
+# restoring them from the target tree afterward so they appear as unstaged diffs.
 
-run() {
-	worktree="$VCSH_BASE"
+_unclobber_retry() {
+	# Never retry if git stopped mid-merge or mid-rebase on a real conflict
+	[ -d "$GIT_DIR/rebase-merge" ] || [ -d "$GIT_DIR/rebase-apply" ] || [ -f "$GIT_DIR/MERGE_HEAD" ] && return
 
-	# Match both "git" (vcsh run) and "/path/to/git" (vcsh shorthand) without a subshell
-	case "$1" in git|*/git) _is_git=1 ;; *) _is_git=0 ;; esac
-
-	# Resolve git aliases (e.g. p=pull) so we match on the canonical command name.
-	# Only resolves simple aliases (not shell aliases starting with !).
-	_cmd="$2"
-	case "$_cmd" in
-		pull|checkout) ;;
+	_cmd=$2
+	_alias=''
+	case $_cmd in
+		pull|checkout|switch) ;;
 		*)
-			_alias="$(git config --get "alias.$_cmd" 2>/dev/null || true)"
-			case "$_alias" in
-				pull*)     _cmd="pull" ;;
-				checkout*) _cmd="checkout" ;;
+			_alias=$(git config --get "alias.$_cmd" 2>/dev/null)
+			case $_alias in
+				pull*)     _cmd=pull ;;
+				checkout*) _cmd=checkout ;;
+				switch*)   _cmd=switch ;;
+				*)         return ;;
 			esac
 			;;
 	esac
 
-	_unclobber_target=""
-
-	if [ "$_is_git" = "1" ] && [ "$_cmd" = "checkout" ]; then
-		# Parse the target ref from the checkout args.
-		# For -b/-B <new-branch> [<start-point>], skip the new branch name
-		# so we land on the start point (where new files actually come from).
-		_target=""
-		_skip_next=0
-		for _arg in "$@"; do
-			if [ "$_skip_next" = "1" ]; then
-				_skip_next=0
-				continue
-			fi
-			case "$_arg" in
-				git|*/git|checkout) ;;
-				-b|-B|--orphan)     _skip_next=1 ;;
-				--)                 break ;;
-				-*)                 ;;
-				*)                  _target="$_arg" ;;
-			esac
-		done
-
-		# If target doesn't resolve locally, try origin/<target>
-		# (handles: git checkout feature, where origin/feature exists)
-		if [ -n "$_target" ] \
-			&& ! git rev-parse -q --verify "$_target" >/dev/null 2>&1; then
-			_target="origin/$_target"
-		fi
-
-		if [ -n "$_target" ] \
-			&& git rev-parse -q --verify "$_target" >/dev/null 2>&1; then
-			_unclobber_target="$_target"
-		fi
-
-	elif [ "$_is_git" = "1" ] && [ "$_cmd" = "pull" ]; then
-		# Do NOT pre-fetch here. A separate fetch before pull doubles SSH sessions
-		# (one pre-fetch + one from git pull itself), which overloads the SSH
-		# ControlMaster and causes intermittent "Cannot rebase onto multiple branches"
-		# failures. Use the locally cached remote ref instead — it reflects the last
-		# pull and is accurate enough for the unclobber diff. If a brand-new remote
-		# file conflicts with an untracked local file, git pull will report a clear
-		# "untracked file would be overwritten" error; the next pull succeeds once
-		# the cached ref is fresh.
-
-		_head="$(git symbolic-ref -q HEAD 2>/dev/null || true)"
-		if [ -n "$_head" ]; then
-			_branch="${_head#refs/heads/}"
-			_upstream="refs/remotes/origin/$_branch"
-			if git rev-parse -q --verify "$_upstream" >/dev/null 2>&1; then
-				_unclobber_target="$_upstream"
-			fi
-		fi
-	fi
-
-	# Move conflicting untracked files out of the way before the operation.
-	# Only untracked files need this treatment — files that exist on disk but
-	# are not in the current HEAD, so git's autostash won't protect them.
-	# Tracked files (even locally modified ones) are left alone: autostash
-	# captures their modifications cleanly, whereas moving them creates a
-	# working-tree deletion that autostash captures as "delete", producing a
-	# modify/delete conflict when the incoming commit updates the same file.
-	if [ -n "$_unclobber_target" ]; then
-		_merge_base="$(git merge-base HEAD "$_unclobber_target" 2>/dev/null || true)"
-		git diff --name-only "${_merge_base:-HEAD}" "$_unclobber_target" 2>/dev/null \
-			| while IFS= read -r path; do
-				src="$worktree/$path"
-				dst="$src.vcsh-unclobber"
-				[ -e "$src" ] || continue
-				[ -e "$dst" ] && continue
-				# Never move a file git knows about. "Knows about" must mean
-				# in HEAD OR in the index — index alone is too narrow, because
-				# any divergence between the two (a transient rebase state,
-				# an interrupted earlier operation, a partial autostash pop)
-				# leaves real tracked files looking untracked to ls-files and
-				# silently moves them out of the worktree. Moving a tracked
-				# file also triggers a modify/delete conflict on autostash pop.
-				git cat-file -e "HEAD:$path" 2>/dev/null && continue
-				git ls-files --error-unmatch -- "$path" >/dev/null 2>&1 && continue
-				mv -- "$src" "$dst"
+	_target=''
+	case $_cmd in
+		pull)
+			_target=$(git rev-parse --quiet --verify FETCH_HEAD 2>/dev/null) || return
+			git merge-base --is-ancestor "$_target" HEAD 2>/dev/null && return
+			;;
+		checkout|switch)
+			_i=0
+			_skip_next=0
+			for _arg in "$@"; do
+				_i=$((_i + 1))
+				[ $_i -le 2 ] && continue
+				if [ $_skip_next -eq 1 ]; then
+					_skip_next=0
+					continue
+				fi
+				case $_arg in
+					-b|-B|-c|-C|--orphan|--conflict|--pathspec-from-file) _skip_next=1 ;;
+					-p|--patch|--) return ;;
+					-)             _target=@{-1} ;;
+					-*)            ;;
+					*)             _target=$_arg ;;
+				esac
 			done
-	fi
+			test ${_target:+x} || return
+			_target=$(git rev-parse --quiet --verify "$_target^{commit}" 2>/dev/null \
+				|| git rev-parse --quiet --verify "origin/$_target^{commit}" 2>/dev/null) || return
+			;;
+	esac
 
+	if git rev-parse --quiet --verify HEAD >/dev/null 2>&1; then
+		_has_head=1
+		_candidates=$(git -C "$VCSH_BASE" -c core.quotePath=false diff --no-renames --name-only --diff-filter A HEAD "$_target" 2>/dev/null)
+	else
+		_has_head=0
+		_candidates=$(git -C "$VCSH_BASE" -c core.quotePath=false ls-tree --full-tree -r --name-only "$_target" 2>/dev/null)
+	fi
+	test ${_candidates:+x} || return
+
+	_moved=0
+	while IFS= read -r _path; do
+		_src="$VCSH_BASE/$_path"
+		_dst="$_src.vcsh-unclobber"
+		[ -e "$_src" ] || [ -L "$_src" ] || continue
+		[ -e "$_dst" ] || [ -L "$_dst" ] && continue
+		git -C "$VCSH_BASE" ls-files --error-unmatch -- "$_path" >/dev/null 2>&1 && continue
+		mv -- "$_src" "$_dst"
+		_moved=1
+	done <<EOF
+$_candidates
+EOF
+
+	[ $_moved -eq 1 ] || return
+
+	info 'unclobbering untracked files'
+
+	# Finish plain pull locally using FETCH_HEAD to avoid a second SSH fetch
+	case "$_cmd:$#:$_alias" in
+		pull:2:|pull:2:pull)
+			if [ $_has_head -eq 0 ]; then
+				"$1" merge FETCH_HEAD
+			else
+				case $(git config --get pull.rebase 2>/dev/null) in
+					true)        "$1" rebase FETCH_HEAD ;;
+					merges)      "$1" rebase --rebase-merges FETCH_HEAD ;;
+					interactive) "$1" rebase --interactive FETCH_HEAD ;;
+					*)           "$1" merge FETCH_HEAD ;;
+				esac
+			fi
+			;;
+		*)
+			"$@"
+			;;
+	esac
+	VCSH_COMMAND_RETURN_CODE=$?
+
+	# Restore from the target tree so moved files are recovered even if retry failed
+	git -C "$VCSH_BASE" -c core.quotePath=false ls-tree --full-tree -r --name-only "$_target" 2>/dev/null | \
+		while IFS= read -r _path; do
+			_src="$VCSH_BASE/$_path.vcsh-unclobber"
+			[ -e "$_src" ] || [ -L "$_src" ] || continue
+			mv -- "$_src" "$VCSH_BASE/$_path"
+		done
+}
+
+run() {
 	hook pre-run
 	use
 	"$@"
 	VCSH_COMMAND_RETURN_CODE=$?
-	hook post-run
 
-	# Restore .vcsh-unclobber files regardless of outcome — leaving them
-	# renamed on disk is worse than restoring after a failed operation.
-	if [ -n "$_unclobber_target" ]; then
-		git ls-tree -r --name-only HEAD 2>/dev/null \
-			| while IFS= read -r path; do
-				src="$worktree/$path.vcsh-unclobber"
-				dst="$worktree/$path"
-				[ -e "$src" ] || continue
-				mv -- "$src" "$dst"
-			done
+	if [ $VCSH_COMMAND_RETURN_CODE -ne 0 ]; then
+		case $1 in
+			git|*/git) _unclobber_retry "$@" ;;
+		esac
 	fi
 
-	return "$VCSH_COMMAND_RETURN_CODE"
+	hook post-run
+	return $VCSH_COMMAND_RETURN_CODE
 }
